@@ -13,6 +13,15 @@
 
 #define BLE_CRED_BIT (1 << 0)
 #define BLE_SCAN_BIT (1 << 1)
+
+#include "esp_wifi.h"
+
+/** Only move to another AP for a clear gain, so two similar APs do not cause flapping */
+#define WIFI_STRONGER_AP_MIN_GAIN_DB 10
+/** Limit of moves per boot, in case the strongest AP accepts and then drops the monitor */
+#define WIFI_STRONGER_AP_MAX_MOVES 3
+#define WIFI_STRONGER_AP_SCAN_MS_PER_CHANNEL 200
+#define WIFI_STRONGER_AP_MOVE_TIMEOUT_MS 10000
 #endif // ESP32
 
 #define WIFI_CONNECT_COUNTDOWN_MAX 180
@@ -57,6 +66,9 @@ bool WifiConnector::connect(String modelName) {
     }
   }
 
+#ifdef ESP32
+  preferStrongestAp();
+#endif
   WiFi.begin();
   String wifiSSID = WIFI()->getWiFiSSID(true);
   if (wifiSSID.isEmpty()) {
@@ -454,6 +466,98 @@ void WifiConnector::_wifiProcess() {
  * @brief Handle and reconnect WiFi
  *
  */
+#ifdef ESP32
+/**
+ * @brief Make the WiFi driver consider every AP of the SSID and prefer the
+ * strongest one, instead of joining the first one that answers
+ * (WIFI_FAST_SCAN, the default).
+ *
+ * setScanMethod() only applies to WiFi.begin(ssid, pass). WiFi.begin() without
+ * arguments and WiFi.reconnect() reuse the station config stored in NVS, so
+ * credentials saved by earlier firmware need their scan method updated once.
+ */
+void WifiConnector::preferStrongestAp(void) {
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+
+  if (!WiFi.enableSTA(true)) {
+    return;
+  }
+
+  wifi_config_t conf;
+  if (esp_wifi_get_config(WIFI_IF_STA, &conf) != ESP_OK || conf.sta.ssid[0] == 0) {
+    return;
+  }
+  if (conf.sta.scan_method == WIFI_ALL_CHANNEL_SCAN &&
+      conf.sta.sort_method == WIFI_CONNECT_AP_BY_SIGNAL) {
+    return;
+  }
+  conf.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+  conf.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+  esp_wifi_set_config(WIFI_IF_STA, &conf);
+}
+
+/**
+ * @brief Once per connection, check that no AP of the same SSID is clearly
+ * stronger than the one in use, and reconnect if there is.
+ *
+ * Even with an all channel scan the driver ends up on a weaker AP when the
+ * strongest one refuses the first attempt, which APs commonly do to a station
+ * that restarted without disconnecting. The driver then silently connects to
+ * the next AP on its list. By the time this check runs the refusing AP accepts
+ * the monitor again, so a plain reconnect lands on it. No BSSID is pinned or
+ * stored.
+ */
+void WifiConnector::checkStrongerAp(void) {
+  if (strongerApChecked) {
+    return;
+  }
+  strongerApChecked = true;
+
+  String ssid = WiFi.SSID();
+  String current = WiFi.BSSIDstr();
+  int currentRssi = WiFi.RSSI();
+  int bestRssi = -127;
+  String best;
+
+  int n = WiFi.scanNetworks(false, false, false, WIFI_STRONGER_AP_SCAN_MS_PER_CHANNEL);
+  for (int i = 0; i < n; i++) {
+    if (WiFi.SSID(i) != ssid) {
+      continue;
+    }
+    if (WiFi.BSSIDstr(i) == current) {
+      currentRssi = WiFi.RSSI(i);
+    } else if (WiFi.RSSI(i) > bestRssi) {
+      bestRssi = WiFi.RSSI(i);
+      best = WiFi.BSSIDstr(i);
+    }
+  }
+  WiFi.scanDelete();
+
+  logInfo("Connected to AP " + current + " channel " + String(WiFi.channel()) + " (" +
+          String(currentRssi) + " dBm)");
+  if (best.isEmpty() || bestRssi < currentRssi + WIFI_STRONGER_AP_MIN_GAIN_DB) {
+    return;
+  }
+  if (strongerApMoves >= WIFI_STRONGER_AP_MAX_MOVES) {
+    return;
+  }
+  strongerApMoves++;
+
+  logInfo("AP " + best + " is stronger (" + String(bestRssi) + " dBm), reconnecting");
+  WiFi.reconnect();
+  uint32_t start = millis();
+  delay(500);
+  while (!WiFi.isConnected() && (uint32_t)(millis() - start) < WIFI_STRONGER_AP_MOVE_TIMEOUT_MS) {
+    delay(100);
+  }
+  if (WiFi.isConnected()) {
+    logInfo("Now connected to AP " + WiFi.BSSIDstr() + " channel " + String(WiFi.channel()) +
+            " (" + String(WiFi.RSSI()) + " dBm)");
+  }
+}
+#endif // ESP32
+
 void WifiConnector::handle(void) {
   // Ignore if WiFi is not configured
   if (hasConfig == false) {
@@ -462,8 +566,14 @@ void WifiConnector::handle(void) {
 
   if (WiFi.isConnected()) {
     lastRetry = millis();
+#ifdef ESP32
+    checkStrongerAp();
+#endif
     return;
   }
+#ifdef ESP32
+  strongerApChecked = false;
+#endif
 
   /** Retry connect WiFi each 10sec */
   uint32_t ms = (uint32_t)(millis() - lastRetry);
