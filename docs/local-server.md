@@ -214,7 +214,7 @@ Field Name: `pm02`
 **NOTES**:
 
 - Set `useEpa2021` to `true` if want to apply EPA 2021 correction factors on top of SLR correction value, otherwise `false`
-- `intercept` and `scalingFactor` values can be obtained from [this article](https://www.airgradient.com/blog/low-readings-from-pms5003/)
+- `intercept` and `scalingFactor` values can be obtained from [this article](https://www.airgradient.com/documentation/kb/pm-batch-correction-factors)
 - If `configurationControl` is set to `local` (eg. when using Home Assistant), correction need to be set manually, see examples below
 
 **Examples**:
