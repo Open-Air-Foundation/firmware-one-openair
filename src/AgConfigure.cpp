@@ -1,5 +1,5 @@
 #include "AgConfigure.h"
-#ifdef ESP32
+#if ESP32
 #include "FS.h"
 #include "SPIFFS.h"
 #else
