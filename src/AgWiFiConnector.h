@@ -72,6 +72,11 @@ private:
                                  int page, int batchSize, int totalPages);
   void handleBleScanRequest();
 
+  bool strongerApChecked = false;
+  uint8_t strongerApMoves = 0;
+  void preferStrongestAp(void);
+  void checkStrongerAp(void);
+
   // BLE server handler
   class ServerCallbacks : public NimBLEServerCallbacks {
   public:
