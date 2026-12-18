@@ -6,6 +6,7 @@
 
 #if defined(CONFIG_IDF_TARGET_ESP32C3)
 #include "esp_efuse.h"
+#include "esp_efuse_table.h"
 #endif
 
 namespace {
@@ -62,6 +63,34 @@ BoardType AgHardwareIdentity::resolve(bool oledDetected,
 
 bool AgHardwareIdentity::isProvisioned(void) const {
   return _value == Value::Indoor || _value == Value::Outdoor;
+}
+
+bool AgHardwareIdentity::isManufacturingComplete(void) const {
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+  return isProvisioned() && esp_efuse_read_field_bit(ESP_EFUSE_WR_DIS_USER_DATA);
+#else
+  return false;
+#endif
+}
+
+bool AgHardwareIdentity::lockManufacturing(void) {
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+  // Check the identity in eFuse itself, not the value cached at boot
+  AgHardwareIdentity current;
+  current.begin();
+  if (!current.isProvisioned()) {
+    return false;
+  }
+  if (esp_efuse_read_field_bit(ESP_EFUSE_WR_DIS_USER_DATA)) {
+    return true;
+  }
+  if (esp_efuse_write_field_bit(ESP_EFUSE_WR_DIS_USER_DATA) != ESP_OK) {
+    return false;
+  }
+  return esp_efuse_read_field_bit(ESP_EFUSE_WR_DIS_USER_DATA);
+#else
+  return false;
+#endif
 }
 
 uint8_t AgHardwareIdentity::getRawValue(void) const { return _rawValue; }
