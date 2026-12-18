@@ -137,6 +137,8 @@ void AgSerialCommands::parseLine() {
     next.command = Command::GetSerial;
   } else if (strcmp(tokens[0], "FACTORY_RESET") == 0) {
     next.command = Command::FactoryReset;
+  } else if (strcmp(tokens[0], "CHECKOUT") == 0) {
+    next.command = Command::Checkout;
   } else if (strcmp(tokens[0], "SET_SLR") == 0) {
     next.command = Command::SetSlr;
     expected = 4;

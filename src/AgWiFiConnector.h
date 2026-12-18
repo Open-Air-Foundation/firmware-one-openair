@@ -62,6 +62,8 @@ private:
   bool bleServerRunning = false;
   bool bleClientConnected = false;
   bool wifiConnecting = false;
+  bool factoryNetworkEnabled = true;
+  String savedSsid;
   ProvisionMethod provisionMethod = ProvisionMethod::Unknown;
 
   bool wifiClientConnected(void);
@@ -123,6 +125,8 @@ public:
   String localIpStr(void);
   bool hasConfigurated(void);
   bool isConfigurePorttalTimeout(void);
+  void setFactoryNetworkEnabled(bool enabled);
+  const String &getSavedSsid(void) const;
 
   void bleNotifyStatus(int status);
 

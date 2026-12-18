@@ -7,7 +7,7 @@
 
 class AgSerialCommands {
 public:
-  enum class Command { Help, GetSerial, SetSlr, GetSlr, FactoryReset };
+  enum class Command { Help, GetSerial, SetSlr, GetSlr, FactoryReset, Checkout };
   enum class Target { PM, Temperature, Humidity };
   struct Request {
     Command command;

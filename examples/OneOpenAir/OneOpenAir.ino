@@ -469,7 +469,7 @@ static void serialCommandHandle(const AgSerialCommands::Request &request, char *
   case Command::Help:
     snprintf(response, size,
              "OK COMMANDS HELP GET_SERIAL SET_SLR <PM|TEMP|HUM> <scale> <intercept> "
-             "GET_SLR <PM|TEMP|HUM> FACTORY_RESET");
+             "GET_SLR <PM|TEMP|HUM> FACTORY_RESET CHECKOUT");
     return;
   case Command::GetSerial:
     snprintf(response, size, "OK SERIAL %s", ag->deviceId().c_str());
@@ -512,6 +512,19 @@ static void serialCommandHandle(const AgSerialCommands::Request &request, char *
     snprintf(response, size, success ? "OK RESET" : "ERROR OPERATION_FAILED");
     return;
   }
+  case Command::Checkout:
+    // Lock BLK3 first: on failure the factory WiFi stays for a retest
+    if (!hardwareIdentity.isProvisioned()) {
+      snprintf(response, size, "ERROR IDENTITY_NOT_SET");
+      return;
+    }
+    if (!hardwareIdentity.lockManufacturing()) {
+      snprintf(response, size, "ERROR OPERATION_FAILED");
+      return;
+    }
+    WiFi.disconnect(true, true);
+    snprintf(response, size, "OK CHECKOUT");
+    return;
   }
   snprintf(response, size, "OK SLR %s %.6f %.6f", target, scale, intercept);
 }
@@ -687,7 +700,9 @@ static void factoryConfigReset(void) {
               mqttTask = NULL;
             }
 
-            /** Reset WIFI */
+            /** Disable the factory WiFi, then reset WIFI */
+            Serial.printf("Factory reset, lock BLK3: %s\n",
+                          hardwareIdentity.lockManufacturing() ? "locked" : "skipped");
             WiFi.disconnect(true, true);
 
             /** Reset local config */
@@ -1352,9 +1367,21 @@ void initializeNetwork() {
 
   if (networkOption == UseWifi) {
     String modelName = AgFirmwareModeName(fwMode);
+    const bool manufacturingComplete = hardwareIdentity.isManufacturingComplete();
+    Serial.printf("Manufacturing complete (BLK3 locked): %s\n",
+                  manufacturingComplete ? "yes" : "no");
+    wifiConnector.setFactoryNetworkEnabled(!manufacturingComplete);
     if (!wifiConnector.connect(modelName)) {
       Serial.println("Cannot initiate wifi connection");
       return;
+    }
+
+    // Customer WiFi saved or just provisioned: the unit has left the factory
+    const String ssid =
+        wifiConnector.isConnected() ? WiFi.SSID() : wifiConnector.getSavedSsid();
+    if (!manufacturingComplete && !ssid.isEmpty() && ssid != wifiConnector.defaultSsid) {
+      Serial.printf("Customer WiFi found, lock BLK3: %s\n",
+                    hardwareIdentity.lockManufacturing() ? "locked" : "skipped");
     }
 
     if (!wifiConnector.isConnected()) {
