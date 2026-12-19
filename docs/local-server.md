@@ -77,8 +77,43 @@ You get the following response:
 | `ledMode`                         | String  | Current configuration of the LED mode                                                  |
 | `firmware`                        | String  | Current firmware version                                                               |
 | `model`                           | String  | Current model name                                                                     |
+| `satellites`                      | Object  | Optional [BTHome satellite readings](#bthome-satellite-readings) keyed by Bluetooth MAC address |
 
 Compensated values apply correction algorithms to make the sensor values more accurate. Temperature and relative humidity correction is only applied on the outdoor monitor Open Air but the properties _compensated will still be send also for the indoor monitor AirGradient ONE.
+
+#### BTHome satellite readings
+
+AirGradient ONE and Open Air monitors can receive unencrypted BTHome v2 advertisements from up to 10 Bluetooth Low Energy (BLE) satellites. Add each satellite's Bluetooth MAC address to the `satellites` list in the monitor's cloud configuration. Use 12 hexadecimal digits without separators, for example `aabbccddeeff`. The local `PUT /config` endpoint ignores this setting.
+
+For example, a Shelly BLU Motion reading can appear in `GET /measures/current` as follows.
+
+```json
+{
+  "satellites": {
+    "aabbccddeeff": {
+      "motion": true,
+      "illuminance": 123.45,
+      "battery": 98,
+      "wifi": -65
+    }
+  }
+}
+```
+
+Each entry contains the supported measurements from the latest advertisement and the BLE signal strength. An absent field means the reading is unavailable. A value of `false` or `0` is a valid reading.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `motion` | Boolean | `true` when motion is detected, `false` when clear |
+| `illuminance` | Number | Light level in lux |
+| `battery` | Number | Battery level in percent (0–100) |
+| `volt` | Number | Voltage in volts, only when the satellite reports it directly |
+| `button` | Number | BTHome button event code, for example `1` for a single press |
+| `atmp` | Number | Temperature in °C, included together with valid humidity |
+| `rhum` | Number | Relative humidity in percent, included together with valid temperature |
+| `wifi` | Number | BLE signal strength (RSSI) in dBm. The top-level `wifi` field measures the monitor's WiFi signal. |
+
+The monitor uses each reading at most twice across local API requests, MQTT publications and WiFi cloud uploads. After two uses, the satellite disappears from the response until the monitor receives another valid advertisement. If no satellite has data to report, the response omits `satellites`.
 
 ### Get Configuration Parameters (GET)
 
