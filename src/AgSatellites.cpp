@@ -4,16 +4,7 @@
 
 AgSatellites::AgSatellites(Measurements &measurement, Configuration &config)
     : _measurements(measurement), _config(config), _pScan(nullptr), _initialized(false),
-      _scanCallbacks(nullptr) {
-  // Initialize satellite array
-  for (int i = 0; i < MAX_SATELLITES; i++) {
-    _satellites[i].id = "";
-    _satellites[i].data.temp = -1000.0f;
-    _satellites[i].data.rhum = -1.0f;
-    _satellites[i].data.rssi = -1000;
-    _satellites[i].data.useCount = 0;
-  }
-}
+      _scanCallbacks(nullptr) {}
 
 AgSatellites::~AgSatellites() {
   // Stop scan if running
@@ -114,50 +105,31 @@ void AgSatellites::processAdvertisedDevice(const NimBLEAdvertisedDevice *device)
     return;
   }
 
-  // Find or create entry in satellites array
-  int index = -1;
-  bool isNewEntry = false;
+  SatelliteData newData;
+  if (!decodeBTHome(payload.data(), payload.size(), newData)) {
+    Serial.printf("Failed to parse data from satellite %s\n", macAddress.c_str());
+    return;
+  }
+  newData.rssi = rssi;
 
-  for (int i = 0; i < MAX_SATELLITES; i++) {
-    if (_satellites[i].id == macAddress) {
-      index = i;
-      break;
-    } else if (_satellites[i].id.length() == 0 && index == -1) {
-      // Found empty slot
-      index = i;
-      isNewEntry = true;
-    }
+  if (newData.temp != -1000.0f && newData.rhum >= 0) {
+    Serial.printf("Satellite %s reported temp %.1f, hum %.1f, rssi %d\n", macAddress.c_str(),
+                  newData.temp, newData.rhum, rssi);
   }
 
-  if (index >= 0) {
-    // TODO: What happen if old satellites is removed?
-    // Only set ID if it's a new entry
-    if (isNewEntry) {
-      _satellites[index].id = macAddress;
-    }
-
-    // Parse BTHome advertising data
-    SatelliteData newData;
-    if (decodeBTHome(payload.data(), payload.size(), newData)) {
-      // Successfully parsed - reset use count when new data is received
-      _satellites[index].data.temp = newData.temp;
-      _satellites[index].data.rhum = newData.rhum;
-      _satellites[index].data.rssi = rssi;
-      _satellites[index].data.useCount = 0;
-      Serial.printf("Satellite %s reported temp %.1f, hum %.1f, rssi %d\n", macAddress.c_str(),
-                    _satellites[index].data.temp, _satellites[index].data.rhum,
-                    _satellites[index].data.rssi);
-    } else {
-      Serial.printf("Failed to parse data from satellite %s\n", macAddress.c_str());
+  std::lock_guard<std::mutex> lock(_satellitesMutex);
+  for (Satellite &satellite : _satellites) {
+    if (satellite.id == macAddress || satellite.id.length() == 0) {
+      if (satellite.id.length() == 0) {
+        satellite.id = macAddress;
+      }
+      satellite.data = newData;
+      return;
     }
   }
 }
 
 bool AgSatellites::decodeBTHome(const uint8_t *payload, size_t size, SatelliteData &data) {
-  // Initialize with invalid values
-  data.temp = -1000.0f;
-  data.rhum = -1.0f;
-
   // Walk through BLE AD structures: [len][type][data...]
   for (size_t i = 0; i + 1 < size;) {
     uint8_t len = payload[i];
@@ -189,10 +161,7 @@ bool AgSatellites::decodeBTHome(const uint8_t *payload, size_t size, SatelliteDa
 
         uint8_t device_info = payload[p++];
 
-        // Check if encrypted
-        bool encrypted = (device_info & 0x01);
-        if (encrypted) {
-          // Not handling encryption
+        if ((device_info >> 5) != 2 || (device_info & 0x01)) {
           return false;
         }
 
@@ -231,16 +200,51 @@ bool AgSatellites::decodeBTHome(const uint8_t *payload, size_t size, SatelliteDa
             p += 1;
             break;
 
-          case 0x01: // Battery (uint8) - skip
+          case 0x01: // Battery percentage
             if (p + 1 > end)
               return false;
-            p += 1;
+            if (payload[p] <= 100) {
+              data.battery = payload[p];
+              found_data = true;
+            }
+            ++p;
             break;
 
-          case 0x0C: // Voltage (uint16) - skip
+          case 0x05: // Illuminance (uint24 LE, 0.01 lux)
+            if (p + 3 > end)
+              return false;
+            data.illuminanceCentiLux = payload[p] | (payload[p + 1] << 8) | (payload[p + 2] << 16);
+            p += 3;
+            found_data = true;
+            break;
+
+          case 0x21: // Motion (0 = clear, 1 = detected)
+            if (p + 1 > end)
+              return false;
+            if (payload[p] <= 1) {
+              data.motion = payload[p];
+              found_data = true;
+            }
+            ++p;
+            break;
+
+          case 0x3A: // Button event code
+            if (p + 1 > end)
+              return false;
+            data.button = payload[p++];
+            found_data = true;
+            break;
+
+          case 0x0C: // Voltage (uint16 LE, 0.001 V)
+          case 0x4A: // Voltage (uint16 LE, 0.1 V)
             if (p + 2 > end)
               return false;
+            data.voltageMillivolts = payload[p] | (payload[p + 1] << 8);
+            if (obj_id == 0x4A) {
+              data.voltageMillivolts *= 100;
+            }
             p += 2;
+            found_data = true;
             break;
 
           default:
@@ -261,5 +265,19 @@ bool AgSatellites::decodeBTHome(const uint8_t *payload, size_t size, SatelliteDa
 }
 
 AgSatellites::Satellite *AgSatellites::getSatellites() { return _satellites; }
+
+bool AgSatellites::takeReading(int index, Satellite &reading) {
+  if (index < 0 || index >= MAX_SATELLITES)
+    return false;
+
+  std::lock_guard<std::mutex> lock(_satellitesMutex);
+  Satellite &satellite = _satellites[index];
+  if (satellite.id.length() == 0 || satellite.data.useCount >= 2)
+    return false;
+
+  reading = satellite;
+  ++satellite.data.useCount;
+  return true;
+}
 
 #endif // ESP32

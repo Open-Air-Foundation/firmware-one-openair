@@ -1007,22 +1007,41 @@ String Measurements::toString(bool localServer, AgFirmwareMode fwMode, int rssi,
 #ifndef ESP8266
   // Add satellites data
   if (satellites_ && config.isSatellitesEnabled()) {
-    AgSatellites::Satellite *satellites = satellites_->getSatellites();
     JSONVar satellitesObj;
     int count = 0;
 
     for (int i = 0; i < MAX_SATELLITES; i++) {
-      if (satellites[i].id.length() > 0 && satellites[i].data.useCount < 2 &&
-          utils::isValidTemperature(satellites[i].data.temp) &&
-          utils::isValidHumidity(satellites[i].data.rhum)) {
-
-        String macKey = satellites[i].id;
-        satellitesObj[macKey.c_str()]["atmp"] = ag->round2(satellites[i].data.temp);
-        satellitesObj[macKey.c_str()]["rhum"] = ag->round2(satellites[i].data.rhum);
-        satellitesObj[macKey.c_str()]["wifi"] = ag->round2(satellites[i].data.rssi);
-        satellites[i].data.useCount++;
-        count++;
+      AgSatellites::Satellite satellite;
+      if (!satellites_->takeReading(i, satellite)) {
+        continue;
       }
+      const auto &data = satellite.data;
+      JSONVar entry;
+      if (utils::isValidTemperature(data.temp) && utils::isValidHumidity(data.rhum)) {
+        entry[json_prop_temp] = ag->round2(data.temp);
+        entry[json_prop_rhum] = ag->round2(data.rhum);
+      }
+      if (data.motion >= 0) {
+        entry["motion"] = (data.motion != 0);
+      }
+      if (data.illuminanceCentiLux >= 0) {
+        entry[localServer ? "illuminance" : "light"] = data.illuminanceCentiLux / 100.0;
+      }
+      if (data.voltageMillivolts >= 0) {
+        entry["volt"] = data.voltageMillivolts / 1000.0;
+      }
+      if (localServer && data.battery >= 0) {
+        entry["battery"] = data.battery;
+      }
+      if (localServer && data.button >= 0) {
+        entry["button"] = data.button;
+      }
+      if (JSON.typeof(entry) == "undefined") {
+        continue;
+      }
+      entry["wifi"] = data.rssi;
+      satellitesObj[satellite.id] = entry;
+      count++;
     }
 
     if (count > 0) {
