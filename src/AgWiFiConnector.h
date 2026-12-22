@@ -62,6 +62,8 @@ private:
   bool bleServerRunning = false;
   bool bleClientConnected = false;
   bool wifiConnecting = false;
+  bool portalOnDemand = false;
+  bool retrySavedWifi = false;
   ProvisionMethod provisionMethod = ProvisionMethod::Unknown;
 
   bool wifiClientConnected(void);
@@ -107,7 +109,9 @@ public:
   void stopBLE();
   #endif // ESP32
   void setupProvisionByPortal(WiFiManagerParameter *disableCloudParam, WiFiManagerParameter *disableCloudInfo);
-  bool connect(String modelName = "");
+  bool connect(String modelName = "", bool openPortal = false);
+  void setPortalOnDemand(bool enabled);
+  bool isRetryingSavedWifi(void);
   void disconnect(void);
   void handle(void);
   void _wifiApCallback(void);
