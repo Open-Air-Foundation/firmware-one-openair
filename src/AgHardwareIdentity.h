@@ -14,6 +14,20 @@ public:
   uint8_t getRawValue(void) const;
   const char *getValueName(void) const;
 
+  /**
+   * @brief Manufacturing is complete when the identity is valid and BLK3 is
+   * write-protected (WR_DIS.USER_DATA).
+   */
+  bool isManufacturingComplete(void) const;
+
+  /**
+   * @brief Burn the BLK3 write-protection bit. Irreversible. Refused unless
+   * the identity read from eFuse is valid.
+   *
+   * @return true if BLK3 is write-protected afterwards
+   */
+  bool lockManufacturing(void);
+
 private:
   enum class Value {
     Unprovisioned,

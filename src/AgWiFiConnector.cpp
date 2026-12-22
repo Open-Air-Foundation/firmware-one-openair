@@ -59,7 +59,11 @@ bool WifiConnector::connect(String modelName) {
 
   WiFi.begin();
   String wifiSSID = WIFI()->getWiFiSSID(true);
-  if (wifiSSID.isEmpty()) {
+  savedSsid = wifiSSID;
+  if (wifiSSID.isEmpty() && !factoryNetworkEnabled) {
+    logInfo("Connected WiFi is empty, factory network disabled, skip default wifi \"" +
+            String(this->defaultSsid) + String("\""));
+  } else if (wifiSSID.isEmpty()) {
     logInfo("Connected WiFi is empty, connect to default wifi \"" +
             String(this->defaultSsid) + String("\""));
 
@@ -532,6 +536,17 @@ bool WifiConnector::hasConfigurated(void) {
  * @return false
  */
 bool WifiConnector::isConfigurePorttalTimeout(void) { return connectorTimeout; }
+
+/**
+ * @brief Allow or skip the default factory WiFi when no WiFi is saved. Call
+ * before connect().
+ */
+void WifiConnector::setFactoryNetworkEnabled(bool enabled) { factoryNetworkEnabled = enabled; }
+
+/**
+ * @brief SSID saved on the device when connect() started, empty if none
+ */
+const String &WifiConnector::getSavedSsid(void) const { return savedSsid; }
 
 /**
  * @brief Set wifi connect to default WiFi
