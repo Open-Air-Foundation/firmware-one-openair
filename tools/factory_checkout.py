@@ -28,8 +28,10 @@ Usage:
     python3 factory_checkout.py --yes --csv checkout.csv
     python3 factory_checkout.py --interactive        # factory station loop
 
---interactive lists the monitors, asks before each batch, shows the results in
-colour, appends them to checkout-<date>.csv and waits for the next batch.
+--interactive lists the monitors and locks them when Enter is pressed (s scans
+again, q quits). Keys pressed before a prompt are ignored. Results are shown in
+colour and appended to checkout-<date>.csv. Monitors locked earlier in the run
+are skipped, so the next batch can be plugged in without restarting.
 """
 
 import argparse
@@ -46,7 +48,7 @@ from serial.tools import list_ports
 VID = 0x303A
 PID = 0x1001
 OK_REPLY = "OK CHECKOUT"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 GREEN = "\033[92m"
 RED = "\033[91m"
@@ -130,45 +132,75 @@ def append_csv(path, monitors):
             writer.writerow([stamp, monitor["port"], monitor["mac"], monitor["result"]])
 
 
-def ask(prompt):
-    """Read one answer; 'q' or end of input quits."""
+def flush_input():
+    """Drop keys pressed before the prompt appeared."""
     try:
-        answer = input(prompt).strip().lower()
+        import msvcrt
+    except ImportError:
+        try:
+            import termios
+
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)
+        except Exception:
+            pass
+        return
+    while msvcrt.kbhit():
+        msvcrt.getwch()
+
+
+def ask(prompt):
+    """Read one answer typed after the prompt; end of input quits."""
+    flush_input()
+    try:
+        return input(prompt).strip().lower()
     except EOFError:
         return "q"
-    return answer
 
 
 def interactive(only_ports, timeout, csv_path) -> int:
     os.system("")  # turn on ANSI colours in the Windows console
     print(f"AirGradient factory checkout {VERSION}")
     print("Locks eFuse BLK3 on every connected monitor. This cannot be undone.")
+    locked = set()  # MACs that replied OK CHECKOUT in this run
     while True:
         print()
         monitors = find_monitors(only_ports)
-        if not monitors:
-            if ask("No monitors found. Plug them in and press Enter (q to quit): ") == "q":
+        pending = [monitor for monitor in monitors if monitor["mac"] not in locked]
+        skipped = len(monitors) - len(pending)
+
+        if not pending:
+            if monitors:
+                message = f"All {skipped} connected monitor(s) are locked. Unplug them,"
+            else:
+                message = "No monitors found."
+            answer = ask(f"{message} Plug in the next monitors and press Enter (q = quit): ")
+            if answer == "q":
                 return 0
             continue
 
-        print(f"{len(monitors)} monitor(s) found:")
-        print_monitors(monitors, colour=False)
-        answer = ask(f"Lock {len(monitors)} monitor(s)? [y = lock, Enter = scan again, q = quit]: ")
+        print(f"{len(pending)} monitor(s) to lock:")
+        print_monitors(pending, colour=False)
+        if skipped:
+            print(f"  ({skipped} already locked in this run, skipped)")
+        answer = ask(f"Enter = lock {len(pending)} monitor(s), s = scan again, q = quit: ")
         if answer == "q":
             return 0
-        if answer != "y":
+        if answer != "":
             continue
 
         print(f"Sending CHECKOUT, up to {timeout:.0f} s ...")
-        failed = checkout_all(monitors, timeout)
-        print_monitors(monitors, colour=True)
-        append_csv(csv_path, monitors)
-        summary = f"{len(monitors) - failed} OK, {failed} NOT OK"
+        failed = checkout_all(pending, timeout)
+        print_monitors(pending, colour=True)
+        append_csv(csv_path, pending)
+        locked.update(
+            monitor["mac"]
+            for monitor in pending
+            if monitor["result"] == OK_REPLY and monitor["mac"] != "?"
+        )
+        summary = f"{len(pending) - failed} OK, {failed} NOT OK"
         print(f"{RED if failed else GREEN}{summary}{RESET}   (saved to {csv_path})")
         if failed:
             print("Set the NOT OK monitors aside and check them.")
-        if ask("Plug in the next monitors and press Enter (q to quit): ") == "q":
-            return 0
 
 
 def main() -> int:
