@@ -70,9 +70,11 @@ bool WifiConnector::connect(String modelName, bool openPortal) {
 #ifdef ESP32
   // Provisioning overwrites the saved credentials even when the new ones fail
   wifi_config_t savedConfig = {};
-  if (retrySavedWifi && esp_wifi_get_config(WIFI_IF_STA, &savedConfig) != ESP_OK) {
+  bool restoreSavedConfig = portalOnDemand;
+  if (portalOnDemand && esp_wifi_get_config(WIFI_IF_STA, &savedConfig) != ESP_OK) {
     logError("Read saved WiFi failed");
     retrySavedWifi = false;
+    restoreSavedConfig = false;
   }
 #endif
 
@@ -323,16 +325,20 @@ bool WifiConnector::connect(String modelName, bool openPortal) {
     delay(6000);
 
 #ifdef ESP32
-    if (retrySavedWifi) {
-      logInfo("Provisioning ended without connection, back to saved WiFi");
+    if (restoreSavedConfig) {
+      // With no customer WiFi saved, this keeps provisioning opening by itself on the next boot
+      logInfo(retrySavedWifi ? "Provisioning ended without connection, back to saved WiFi"
+                             : "Provisioning ended without connection, discard new WiFi");
       WiFi.mode(WIFI_STA);
       WiFi.disconnect();
       esp_wifi_set_storage(WIFI_STORAGE_FLASH);
       if (esp_wifi_set_config(WIFI_IF_STA, &savedConfig) != ESP_OK) {
         logError("Restore saved WiFi failed");
       }
-      WiFi.begin();
-      hasConfig = true;
+      if (retrySavedWifi) {
+        WiFi.begin();
+        hasConfig = true;
+      }
     }
 #endif
   } else {
