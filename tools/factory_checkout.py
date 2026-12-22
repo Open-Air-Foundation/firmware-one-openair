@@ -26,10 +26,15 @@ Usage:
     python3 factory_checkout.py --yes                # CHECKOUT on every monitor
     python3 factory_checkout.py --ports COM5 COM9 --yes
     python3 factory_checkout.py --yes --csv checkout.csv
+    python3 factory_checkout.py --interactive        # factory station loop
+
+--interactive lists the monitors, asks before each batch, shows the results in
+colour, appends them to checkout-<date>.csv and waits for the next batch.
 """
 
 import argparse
 import csv
+import os
 import sys
 import threading
 import time
@@ -41,6 +46,11 @@ from serial.tools import list_ports
 VID = 0x303A
 PID = 0x1001
 OK_REPLY = "OK CHECKOUT"
+VERSION = "1.0.0"
+
+GREEN = "\033[92m"
+RED = "\033[91m"
+RESET = "\033[0m"
 
 
 def find_monitors(only_ports):
@@ -87,6 +97,80 @@ def checkout(monitor, timeout):
         connection.close()
 
 
+def checkout_all(monitors, timeout):
+    threads = [threading.Thread(target=checkout, args=(monitor, timeout)) for monitor in monitors]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return sum(1 for monitor in monitors if monitor["result"] != OK_REPLY)
+
+
+def print_monitors(monitors, colour):
+    for monitor in monitors:
+        line = f"  {monitor['port']:<8} {monitor['mac']:<18}"
+        if "result" not in monitor:
+            print(line)
+        elif not colour:
+            print(f"{line} {monitor['result']}")
+        else:
+            code = GREEN if monitor["result"] == OK_REPLY else RED
+            print(f"{code}{line} {monitor['result']}{RESET}")
+
+
+def append_csv(path, monitors):
+    """Append one row per monitor; write the header when the file is new."""
+    new_file = not os.path.exists(path)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    with open(path, "a", newline="") as file:
+        writer = csv.writer(file)
+        if new_file:
+            writer.writerow(["time", "port", "mac", "result"])
+        for monitor in monitors:
+            writer.writerow([stamp, monitor["port"], monitor["mac"], monitor["result"]])
+
+
+def ask(prompt):
+    """Read one answer; 'q' or end of input quits."""
+    try:
+        answer = input(prompt).strip().lower()
+    except EOFError:
+        return "q"
+    return answer
+
+
+def interactive(only_ports, timeout, csv_path) -> int:
+    os.system("")  # turn on ANSI colours in the Windows console
+    print(f"AirGradient factory checkout {VERSION}")
+    print("Locks eFuse BLK3 on every connected monitor. This cannot be undone.")
+    while True:
+        print()
+        monitors = find_monitors(only_ports)
+        if not monitors:
+            if ask("No monitors found. Plug them in and press Enter (q to quit): ") == "q":
+                return 0
+            continue
+
+        print(f"{len(monitors)} monitor(s) found:")
+        print_monitors(monitors, colour=False)
+        answer = ask(f"Lock {len(monitors)} monitor(s)? [y = lock, Enter = scan again, q = quit]: ")
+        if answer == "q":
+            return 0
+        if answer != "y":
+            continue
+
+        print(f"Sending CHECKOUT, up to {timeout:.0f} s ...")
+        failed = checkout_all(monitors, timeout)
+        print_monitors(monitors, colour=True)
+        append_csv(csv_path, monitors)
+        summary = f"{len(monitors) - failed} OK, {failed} NOT OK"
+        print(f"{RED if failed else GREEN}{summary}{RESET}   (saved to {csv_path})")
+        if failed:
+            print("Set the NOT OK monitors aside and check them.")
+        if ask("Plug in the next monitors and press Enter (q to quit): ") == "q":
+            return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -98,10 +182,24 @@ def main() -> int:
     parser.add_argument(
         "--timeout", type=float, default=30.0, help="seconds to wait for each reply"
     )
-    parser.add_argument("--csv", help="save time, port, MAC and result to this file")
+    parser.add_argument("--csv", help="append time, port, MAC and result to this file")
+    parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help="ask before each batch and log to checkout-<date>.csv unless --csv is given",
+    )
+    parser.add_argument("--version", action="version", version=VERSION)
     args = parser.parse_args()
 
     only_ports = {port.upper() for port in args.ports} if args.ports else None
+
+    if args.interactive:
+        csv_path = args.csv or f"checkout-{time.strftime('%Y-%m-%d')}.csv"
+        try:
+            return interactive(only_ports, args.timeout, csv_path)
+        except KeyboardInterrupt:
+            return 0
+
     monitors = find_monitors(only_ports)
     if not monitors:
         print("ERROR: no ESP32-C3 monitors (303A:1001) found", file=sys.stderr)
@@ -109,33 +207,14 @@ def main() -> int:
 
     if not args.yes:
         print(f"{len(monitors)} monitor(s) found. Add --yes to send CHECKOUT (irreversible):")
-        for monitor in monitors:
-            print(f"  {monitor['port']:<8} {monitor['mac']}")
+        print_monitors(monitors, colour=False)
         return 0
 
-    threads = [
-        threading.Thread(target=checkout, args=(monitor, args.timeout)) for monitor in monitors
-    ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-
-    failed = 0
-    for monitor in monitors:
-        print(f"{monitor['port']:<8} {monitor['mac']:<18} {monitor['result']}")
-        if monitor["result"] != OK_REPLY:
-            failed += 1
+    failed = checkout_all(monitors, args.timeout)
+    print_monitors(monitors, colour=False)
     print(f"{len(monitors) - failed} OK, {failed} not OK")
-
     if args.csv:
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        with open(args.csv, "w", newline="") as file:
-            writer = csv.writer(file)
-            writer.writerow(["time", "port", "mac", "result"])
-            for monitor in monitors:
-                writer.writerow([stamp, monitor["port"], monitor["mac"], monitor["result"]])
-
+        append_csv(args.csv, monitors)
     return 1 if failed else 0
 
 
