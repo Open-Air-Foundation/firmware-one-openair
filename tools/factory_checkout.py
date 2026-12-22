@@ -13,6 +13,11 @@ first (program_hardware_identity.py), otherwise the monitor replies
 ERROR IDENTITY_NOT_SET. The exit code is 1 if any monitor does not reply
 OK CHECKOUT.
 
+The monitor reads serial commands about 11 s after power-on, and never in
+offline mode or during the LED test. A command sent earlier waits in the USB
+buffer, so the default timeout of 30 s covers a monitor that was just
+plugged in.
+
 Dependency:
     python3 -m pip install pyserial
 
@@ -75,7 +80,7 @@ def checkout(monitor, timeout):
                 if line.startswith(("#AG OK", "#AG ERROR")):
                     monitor["result"] = line[4:]
                     return
-        monitor["result"] = "NO REPLY"
+        monitor["result"] = "NO REPLY (still booting, offline mode or LED test?)"
     except serial.SerialException as error:
         monitor["result"] = f"ERROR PORT {error}"
     finally:
@@ -91,7 +96,7 @@ def main() -> int:
         "--yes", action="store_true", help="send CHECKOUT (burns eFuse, irreversible)"
     )
     parser.add_argument(
-        "--timeout", type=float, default=10.0, help="seconds to wait for each reply"
+        "--timeout", type=float, default=30.0, help="seconds to wait for each reply"
     )
     parser.add_argument("--csv", help="save time, port, MAC and result to this file")
     args = parser.parse_args()
