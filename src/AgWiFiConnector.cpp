@@ -5,6 +5,7 @@
 
 #ifdef ESP32
 #include "WiFiType.h"
+#include "esp_wifi.h"
 #include "esp32-hal.h"
 
 #define BLE_SERVICE_UUID "acbcfea8-e541-4c40-9bfd-17820f16c95c"
@@ -19,6 +20,7 @@
 #define WIFI_PROVISION_CONNECT_TIMEOUT_SEC 30
 #define WIFI_PROVISION_CONNECT_TIMEOUT_MS (WIFI_PROVISION_CONNECT_TIMEOUT_SEC * 1000)
 #define WIFI_HOTSPOT_PASSWORD_DEFAULT "cleanair"
+#define BLE_RECONNECT_WINDOW_MS 60000
 
 #define WIFI() ((WiFiManager *)(this->wifi))
 
@@ -45,10 +47,12 @@ WifiConnector::~WifiConnector() {}
 /**
  * @brief Connection to WIFI AP process. Just call one times
  *
+ * @param modelName Model name advertised over BLE
+ * @param openPortal Skip the connection attempt and open provisioning right away
  * @return true Success
  * @return false Failure
  */
-bool WifiConnector::connect(String modelName) {
+bool WifiConnector::connect(String modelName, bool openPortal) {
   if (wifi == NULL) {
     wifi = new WiFiManager();
     if (wifi == NULL) {
@@ -59,7 +63,24 @@ bool WifiConnector::connect(String modelName) {
 
   WiFi.begin();
   String wifiSSID = WIFI()->getWiFiSSID(true);
-  if (wifiSSID.isEmpty()) {
+
+  // The factory network does not count: a new monitor can still have it saved
+  retrySavedWifi = portalOnDemand && !wifiSSID.isEmpty() && wifiSSID != this->defaultSsid;
+
+#ifdef ESP32
+  // Provisioning overwrites the saved credentials even when the new ones fail
+  wifi_config_t savedConfig = {};
+  bool restoreSavedConfig = portalOnDemand;
+  if (portalOnDemand && esp_wifi_get_config(WIFI_IF_STA, &savedConfig) != ESP_OK) {
+    logError("Read saved WiFi failed");
+    retrySavedWifi = false;
+    restoreSavedConfig = false;
+  }
+#endif
+
+  if (openPortal) {
+    logInfo("Provisioning requested, skip WiFi connection attempt");
+  } else if (wifiSSID.isEmpty()) {
     logInfo("Connected WiFi is empty, connect to default wifi \"" +
             String(this->defaultSsid) + String("\""));
 
@@ -113,6 +134,12 @@ bool WifiConnector::connect(String modelName) {
   if (WiFi.isConnected()) {
     hasConfig = true;
     sm.handleLeds(AgStateMachineWiFiManagerStaConnected);
+    return true;
+  }
+
+  if (retrySavedWifi && !openPortal) {
+    logInfo("Saved WiFi not available, keep retrying in background");
+    hasConfig = true;
     return true;
   }
 
@@ -214,9 +241,18 @@ bool WifiConnector::connect(String modelName) {
     sm.handleLeds(AgStateMachineWiFiManagerPortalActive);
 
     uint32_t wdMillis = 0;
+    uint32_t clientSeenAt = millis();
 
-    // Loop until the BLE client disconnected or WiFi connected
-    while (isBleClientConnected() && !WiFi.isConnected()) {
+    // Loop until WiFi connected or the BLE client disconnected. With customer WiFi saved,
+    // provisioning does not reopen by itself, so give a dropped client time to reconnect.
+    while (!WiFi.isConnected()) {
+      if (isBleClientConnected()) {
+        clientSeenAt = millis();
+      } else if (!retrySavedWifi ||
+                 (uint32_t)(millis() - clientSeenAt) >= BLE_RECONNECT_WINDOW_MS) {
+        break;
+      }
+
       EventBits_t bits = xEventGroupWaitBits(
         bleEventGroup,
         BLE_SCAN_BIT | BLE_CRED_BIT,
@@ -287,6 +323,24 @@ bool WifiConnector::connect(String modelName) {
       sm.displayHandle(AgStateMachineWiFiManagerConnectFailed);
     }
     delay(6000);
+
+#ifdef ESP32
+    if (restoreSavedConfig) {
+      // With no customer WiFi saved, this keeps provisioning opening by itself on the next boot
+      logInfo(retrySavedWifi ? "Provisioning ended without connection, back to saved WiFi"
+                             : "Provisioning ended without connection, discard new WiFi");
+      WiFi.mode(WIFI_STA);
+      WiFi.disconnect();
+      esp_wifi_set_storage(WIFI_STORAGE_FLASH);
+      if (esp_wifi_set_config(WIFI_IF_STA, &savedConfig) != ESP_OK) {
+        logError("Restore saved WiFi failed");
+      }
+      if (retrySavedWifi) {
+        WiFi.begin();
+        hasConfig = true;
+      }
+    }
+#endif
   } else {
     hasConfig = true;
     logInfo("WiFi Connected: " + WiFi.SSID() + " IP: " + localIpStr());
@@ -304,6 +358,17 @@ bool WifiConnector::connect(String modelName) {
 
   return true;
 }
+
+/**
+ * @brief When enabled, connect() opens provisioning by itself only if no
+ * customer WiFi is saved. Call before connect().
+ */
+void WifiConnector::setPortalOnDemand(bool enabled) { portalOnDemand = enabled; }
+
+/**
+ * @brief Not connected, but customer WiFi is saved and handle() keeps retrying
+ */
+bool WifiConnector::isRetryingSavedWifi(void) { return retrySavedWifi && !WiFi.isConnected(); }
 
 /**
  * @brief Disconnect to current connected WiFi AP

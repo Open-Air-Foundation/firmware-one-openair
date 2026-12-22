@@ -43,6 +43,7 @@ CC BY-SA 4.0 Attribution-ShareAlike 4.0 International License
 #include "EEPROM.h"
 #include "ESPmDNS.h"
 #include "AgFanController.h"
+#include "DoublePress.h"
 #include "Libraries/airgradient-client/src/common.h"
 #include "LocalServer.h"
 #include "MqttClient.h"
@@ -85,6 +86,7 @@ CC BY-SA 4.0 Attribution-ShareAlike 4.0 International License
 #define DISPLAY_DELAY_SHOW_CONTENT_MS 2000                 /** ms */
 #define BOARD_SELECTION_REBOOT_DELAY_MS 3000               /** ms */
 #define FIRMWARE_CHECK_FOR_UPDATE_MS (60 * 60 * 1000)      /** ms */
+#define BUTTON_SAMPLE_INTERVAL 20                          /** ms */
 #define TIME_TO_START_POWER_CYCLE_CELLULAR_MODULE (1 * 60) /** minutes */
 #define TIMEOUT_WAIT_FOR_CELLULAR_MODULE_READY (2 * 60)    /** minutes */
 
@@ -128,12 +130,19 @@ static TaskHandle_t mainTaskHandle = NULL;
 TaskHandle_t handleNetworkTask = NULL;
 static TaskHandle_t handleSerialTask = NULL;
 static bool firmwareUpdateInProgress = false;
+static bool localServicesStarted = false;
 static bool serialResetRequested = false;
 static void serialCommandHandle(const AgSerialCommands::Request &request, char *response,
                                 size_t size);
 static AgSerialCommands serialCommands(Serial, serialCommandHandle);
 
 static uint32_t factoryBtnPressTime = 0;
+
+// Kept over a software reset to open provisioning on the next boot
+#define PROVISIONING_REQUEST_MAGIC 0x50524F56
+RTC_NOINIT_ATTR static uint32_t provisioningRequestMagic;
+static bool provisioningRequested = false;
+static std::atomic<bool> buttonDoublePressed{false};
 static AgFirmwareMode fwMode = FW_MODE_I_9PSL;
 static bool ledBarButtonTest = false;
 static String fwNewVersion;
@@ -164,6 +173,9 @@ static void mdnsInit(void);
 static void createMqttTask(void);
 static void initMqtt(void);
 static void factoryConfigReset(void);
+static void startDoublePressDetection(void);
+static void provisioningRequestHandle(void);
+static void startLocalServices(void);
 static void wdgFeedUpdate(void);
 static void ledBarEnabledUpdate(void);
 static bool sgp41Init(void);
@@ -212,6 +224,10 @@ void setup() {
   // Set reason why esp is reset
   esp_reset_reason_t reason = esp_reset_reason();
   measurements.setResetReason(reason);
+
+  provisioningRequested =
+      reason == ESP_RST_SW && provisioningRequestMagic == PROVISIONING_REQUEST_MAGIC;
+  provisioningRequestMagic = 0;
 
   /** Initialize local configure */
   configuration.begin();
@@ -277,7 +293,9 @@ void setup() {
   if (ag->isOne()) { // Offline mode only available for indoor monitor
     /** Show message confirm offline mode, should me perform if LED bar button
      * test pressed */
-    if (ledBarButtonTest == false) {
+    if (provisioningRequested) {
+      Serial.println("Provisioning requested, skip offline mode prompt");
+    } else if (ledBarButtonTest == false) {
       oledDisplay.setText("Press now for",
                           configuration.isOfflineMode() ? "online mode" : "offline mode", "");
       uint32_t startTime = millis();
@@ -351,6 +369,10 @@ void setup() {
     } else {
       assert("Failed to create networking task");
     }
+  }
+
+  if (ag->isOne() && networkOption == UseWifi && configuration.isOfflineMode() == false) {
+    startDoublePressDetection();
   }
 
   // Log monitor mode for debugging purpose
@@ -441,6 +463,9 @@ void loop() {
 
   /** factory reset handle */
   factoryConfigReset();
+
+  /** Open provisioning on demand */
+  provisioningRequestHandle();
 
   if (configuration.isCommandRequested()) {
     // Each state machine already has an independent request command check
@@ -722,6 +747,49 @@ static void factoryConfigReset(void) {
   }
 }
 
+/**
+ * @brief Sample the button from a timer, so quick presses are not missed while
+ * loop() is busy reading sensors
+ */
+static void startDoublePressDetection(void) {
+  static DoublePress doublePress;
+  esp_timer_create_args_t args = {};
+  args.callback = [](void *) {
+    const bool pressed = ag->button.getState() == ag->button.BUTTON_PRESSED;
+    if (doublePress.update(pressed, millis())) {
+      buttonDoublePressed = true;
+    }
+  };
+  args.name = "button";
+
+  esp_timer_handle_t timer = nullptr;
+  if (esp_timer_create(&args, &timer) != ESP_OK ||
+      esp_timer_start_periodic(timer, BUTTON_SAMPLE_INTERVAL * 1000) != ESP_OK) {
+    Serial.println("Failed to start button timer");
+  }
+}
+
+/**
+ * @brief Two quick presses while WiFi is not connected restart the monitor into
+ * provisioning. The restart frees port 80 and the BLE stack for the portal.
+ */
+static void provisioningRequestHandle(void) {
+  if (buttonDoublePressed.exchange(false) == false) {
+    return;
+  }
+
+  if (wifiConnector.isConnected()) {
+    Serial.println("Button pressed twice, ignored: WiFi is connected");
+    return;
+  }
+
+  Serial.println("Button pressed twice, restart into provisioning");
+  oledDisplay.setText("Opening", "WiFi setup", "...");
+  provisioningRequestMagic = PROVISIONING_REQUEST_MAGIC;
+  delay(1000);
+  ESP.restart();
+}
+
 static void wdgFeedUpdate(void) {
   ag->watchdog.reset();
   Serial.println("External watchdog feed!");
@@ -960,10 +1028,12 @@ static void oneIndoorInit(void) {
   ag->watchdog.begin();
 
   /** Run LED test on start up if button pressed */
-  oledDisplay.setText("Press now for", "LED test", "");
   ledBarButtonTest = false;
+  if (provisioningRequested == false) {
+    oledDisplay.setText("Press now for", "LED test", "");
+  }
   uint32_t stime = millis();
-  while (true) {
+  while (provisioningRequested == false) {
     if (ag->button.getState() == ag->button.BUTTON_PRESSED) {
       ledBarButtonTest = true;
       stateMachine.executeLedBarPowerUpTest();
@@ -1289,6 +1359,16 @@ static void saveOperatorState() {
                 failCount, ops.c_str());
 }
 
+/**
+ * @brief Start the services that need a WiFi connection
+ */
+static void startLocalServices(void) {
+  mdnsInit();
+  localServer.begin();
+  // Apply mqtt connection if configured
+  initMqtt();
+}
+
 void initializeNetwork() {
   // Check if cellular module available
   agSerial = new AgSerial(Wire);
@@ -1352,8 +1432,15 @@ void initializeNetwork() {
 
   if (networkOption == UseWifi) {
     String modelName = AgFirmwareModeName(fwMode);
-    if (!wifiConnector.connect(modelName)) {
+    wifiConnector.setPortalOnDemand(ag->isOne());
+    if (!wifiConnector.connect(modelName, provisioningRequested)) {
       Serial.println("Cannot initiate wifi connection");
+      return;
+    }
+
+    if (wifiConnector.isRetryingSavedWifi()) {
+      // networkingTask starts the local services once WiFi connects
+      Serial.println("Continue without WiFi");
       return;
     }
 
@@ -1366,10 +1453,8 @@ void initializeNetwork() {
     }
 
     // Initiate local network configuration
-    mdnsInit();
-    localServer.begin();
-    // Apply mqtt connection if configured
-    initMqtt();
+    startLocalServices();
+    localServicesStarted = true;
 
     // Ignore the rest if cloud connection to AirGradient is disabled
     if (configuration.isCloudConnectionDisabled()) {
@@ -2001,6 +2086,20 @@ void restartIfCeClientIssueOverTwoHours() {
 }
 
 void networkingTask(void *args) {
+  // Monitor booted without WiFi: finish the network setup once it connects
+  if (networkOption == UseWifi && localServicesStarted == false) {
+    while (wifiConnector.isConnected() == false) {
+      wifiConnector.handle();
+      delay(1000);
+    }
+    Serial.println("WiFi connected, start local services");
+    startLocalServices();
+    localServicesStarted = true;
+    if (configuration.isCloudConnectionDisabled() == false) {
+      configurationUpdateSchedule();
+    }
+  }
+
   // If cloud connection enabled, run first transmission to server at boot
   if (configuration.isCloudConnectionDisabled() == false) {
     // OTA check on boot
