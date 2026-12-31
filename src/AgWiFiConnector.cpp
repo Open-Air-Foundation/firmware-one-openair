@@ -160,6 +160,8 @@ bool WifiConnector::connect(String modelName) {
   // If ble client connect, then wifi portal will be stopped (see wifi_cfg task)
   AgStateMachineState stateOld = sm.getDisplayState();
   while (WIFI()->getConfigPortalActive()) {
+    keepBleAdvertising();
+
     /** LED animation and display update content */
     if (WiFi.isConnected() == false) {
       /** Display countdown */
@@ -746,8 +748,8 @@ void WifiConnector::setupProvisionByBLE(const char *modelName) {
   NimBLEDevice::init("AirGradient");
   NimBLEDevice::setPower(3); /** +3db */
 
-  /** bonding, MITM, don't need BLE secure connections as we are using passkey pairing */
-  NimBLEDevice::setSecurityAuth(false, false, true);
+  /** bonding, no MITM, BLE secure connections */
+  NimBLEDevice::setSecurityAuth(true, false, true);
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
 
   pServer = NimBLEDevice::createServer();
@@ -802,6 +804,20 @@ void WifiConnector::setupProvisionByBLE(const char *modelName) {
   }
 
   Serial.println("Provision by BLE ready");
+}
+
+/**
+ * @brief Restart BLE advertising if it stopped while no client is connected
+ */
+void WifiConnector::keepBleAdvertising() {
+  if (!bleServerRunning || (uint32_t)(millis() - bleAdvertisingCheckedAt) < 1000) {
+    return;
+  }
+  bleAdvertisingCheckedAt = millis();
+  if (pServer->getConnectedCount() == 0 && !NimBLEDevice::getAdvertising()->isAdvertising()) {
+    Serial.println("BLE advertising stopped, restarting");
+    NimBLEDevice::startAdvertising();
+  }
 }
 
 void WifiConnector::stopBLE() {
