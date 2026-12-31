@@ -51,6 +51,7 @@ private:
   #ifdef ESP32
   NimBLEServer *pServer;
   EventGroupHandle_t bleEventGroup;
+  uint32_t bleAdvertisingCheckedAt = 0;
   #endif // ESP32
 
   String ssid;
@@ -71,6 +72,7 @@ private:
   String buildPaginatedWiFiJSON(WiFiNetwork networks[], int totalCount,
                                  int page, int batchSize, int totalPages);
   void handleBleScanRequest();
+  void keepBleAdvertising();
 
   // BLE server handler
   class ServerCallbacks : public NimBLEServerCallbacks {
